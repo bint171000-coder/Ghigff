@@ -1,0 +1,168 @@
+name: Secure RDP with Tailscale (artifact .rdp + creds)
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      RDP_USER: TOOLBOXLAP
+
+    steps:
+      - name: Check required secret (TAILSCALE_AUTH_KEY)
+        shell: pwsh
+        run: |
+          if (-not "${{ secrets.TAILSCALE_AUTH_KEY }}") {
+            Write-Error "❌ Secret TAILSCALE_AUTH_KEY missing. Add it at Repository → Settings → Secrets → Actions"
+            exit 1
+          }
+          Write-Host "✅ TAILSCALE_AUTH_KEY found."
+
+      - name: Determine or generate RDP password (no plain print to logs)
+        id: password_step
+        shell: pwsh
+        run: |
+          # If RDP_PASSWORD secret exists, use it; else generate a strong password.
+          if ("${{ secrets.RDP_PASSWORD }}") {
+            $pwd = "${{ secrets.RDP_PASSWORD }}"
+            Write-Host "Using RDP_PASSWORD from secrets."
+            # Save to env for later steps (not printed)
+            Write-Output "RDP_PASSWORD=$pwd" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Output "RDP_PASSWORD_SOURCE=secret" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            function New-RandomPassword([int]$len = 16) {
+              $chars = ('a'..'z') + ('A'..'Z') + ('0'..'9') + ('!','@','#','$','%','^','&','*','-','_','=','+','?')
+              -join ((1..$len) | ForEach-Object { $chars | Get-Random })
+            }
+            $pwd = New-RandomPassword 18
+            Write-Output "RDP_PASSWORD=$pwd" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Output "RDP_PASSWORD_SOURCE=generated" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            # For security: print a short warning only; do NOT print the password.
+            Write-Host "No secret provided — generated password stored as artifact later (not shown in logs)."
+          }
+
+      - name: Enable RDP, NLA and firewall
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          try {
+            Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1 -Force
+            Write-Host "NLA enabled"
+          } catch { Write-Host "Could not enforce NLA; continuing" }
+          Set-Service -Name TermService -StartupType Automatic
+          Start-Service -Name TermService
+          if (-not (Get-NetFirewallRule -DisplayName "RDP-Tailscale" -ErrorAction SilentlyContinue)) {
+            New-NetFirewallRule -DisplayName "RDP-Tailscale" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389
+            Write-Host "Firewall rule RDP-Tailscale created"
+          } else { Write-Host "Firewall rule exists" }
+
+      - name: Create/update RDP user (secure)
+        shell: pwsh
+        run: |
+          $user = "${{ env.RDP_USER }}"
+          $pwd = $env:RDP_PASSWORD
+          if (-not $pwd) { Write-Error "No RDP_PASSWORD available"; exit 1 }
+          $securePass = ConvertTo-SecureString $pwd -AsPlainText -Force
+
+          if (-not (Get-LocalUser -Name $user -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name $user -Password $securePass -AccountNeverExpires -PasswordNeverExpires
+            Write-Host "Created local user $user"
+          } else {
+            Get-LocalUser -Name $user | Set-LocalUser -Password $securePass
+            Write-Host "Updated password for $user"
+          }
+
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $user -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Administrators" -Member $user -ErrorAction SilentlyContinue
+          Write-Host "User added to Remote Desktop Users and Administrators (if not present)."
+
+      - name: Install Tailscale (stable MSI)
+        shell: pwsh
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup.msi"
+          $installer = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installer -UseBasicParsing
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installer`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installer -Force
+          Write-Host "Tailscale installed."
+
+      - name: Connect Tailscale and wait for IPv4
+        shell: pwsh
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          $exe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          if (-not (Test-Path $exe)) { Write-Error "tailscale.exe not found"; exit 1 }
+          & $exe up --authkey=$env:TAILSCALE_AUTH_KEY --hostname "gh-runner-$($env:GITHUB_RUN_ID)" | Out-Null
+          $tsIP = $null
+          for ($i=0; $i -lt 20 -and -not $tsIP; $i++) {
+            Start-Sleep -Seconds 5
+            $ips = (& $exe ip -4) -join "`n"
+            if ($ips -and $ips.Trim()) { $tsIP = $ips.Trim() }
+          }
+          if (-not $tsIP) { Write-Error "Tailscale IP not assigned"; exit 1 }
+          Write-Output "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Assigned Tailscale IP: $tsIP"
+
+      - name: Verify RDP connectivity (runner -> itself)
+        shell: pwsh
+        run: |
+          $ip = $env:TAILSCALE_IP
+          if (-not $ip) { Write-Error "No Tailscale IP found"; exit 1 }
+          $test = Test-NetConnection -ComputerName $ip -Port 3389 -InformationLevel "Detailed"
+          if (-not $test.TcpTestSucceeded) { Write-Error "TCP to $ip:3389 failed"; exit 1 }
+          Write-Host "TCP connectivity OK"
+
+      - name: Create .rdp file and credentials.txt (artifact)
+        shell: pwsh
+        run: |
+          $ip = $env:TAILSCALE_IP
+          $user = "${{ env.RDP_USER }}"
+          $pwd = $env:RDP_PASSWORD
+          $work = "$env:RUNNER_TEMP/rdp_artifact"
+          New-Item -Path $work -ItemType Directory -Force | Out-Null
+
+          # Create connection.rdp (standard RDP file)
+          $rdpPath = Join-Path $work "connection.rdp"
+          $rdpContent = @"
+full address:s:$ip:3389
+username:s:$user
+prompt for credentials:i:1
+negotiate security layer:i:1
+authentication level:i:2
+enablecredsspsupport:i:1
+audiomode:i:0
+redirectprinters:i:0
+redirectcomports:i:0
+redirectsmartcards:i:0
+disable wallpaper:i:1
+"@
+          $rdpContent | Out-File -FilePath $rdpPath -Encoding ascii
+
+          # Save credentials file (only artifact) - DO NOT print password to logs
+          $credPath = Join-Path $work "credentials.txt"
+          "Username: $user" | Out-File -FilePath $credPath -Encoding utf8
+          "Password: $pwd" | Out-File -FilePath $credPath -Encoding utf8 -Append
+          "Tailscale IP: $ip" | Out-File -FilePath $credPath -Encoding utf8 -Append
+
+          Write-Host "Created artifacts in $work"
+
+      - name: Upload connection artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdp-connection
+          path: ${{ runner.temp }}/rdp_artifact
+
+      - name: Limited keep-alive (2 minutes) then finish
+        shell: pwsh
+        run: |
+          for ($i=1; $i -le 2; $i++) {
+            Write-Host "Keep-alive tick $i/2 - waiting 60s"
+            Start-Sleep -Seconds 60
+          }
+          Write-Host "Workflow ending. Download the artifact 'rdp-connection' from Actions → this run → Artifacts."
